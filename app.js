@@ -259,7 +259,7 @@ async function elevenFetch(path, opts) {
   if (opts.binary) headers.Accept = 'audio/mpeg';
   let res;
   try { res = await fetch(ELEVEN + path, { method: opts.method || 'GET', headers, body }); }
-  catch (e) { throw new Error('Нет связи с ElevenLabs. Проверьте интернет и попробуйте ещё раз.'); }
+  catch (e) { throw new Error('Нет связи с ElevenLabs. Проверьте интернет. Если ElevenLabs недоступен в вашей стране, выберите выше озвучку Google.'); }
   if (!res.ok) { let d = null; try { d = await res.json(); } catch (e) { /* без деталей */ } throw new Error(elevenErrorText(res.status, d)); }
   if (opts.binary) return res.arrayBuffer();
   return (res.headers.get('content-type') || '').includes('json') ? res.json() : null;
@@ -284,6 +284,104 @@ function voiceSettings(model, manner) {
   if (manner === 'expressive') return { stability: v3 ? 0.0 : 0.3, similarity_boost: 0.8, style: v3 ? 0.0 : 0.6, use_speaker_boost: true };
   if (manner === 'calm') return { stability: v3 ? 1.0 : 0.75, similarity_boost: 0.8, style: v3 ? 0.0 : 0.1, use_speaker_boost: true };
   return { stability: 0.5, similarity_boost: 0.75, style: v3 ? 0.0 : 0.2, use_speaker_boost: true };
+}
+
+// ---- озвучка Google (Gemini TTS): запасной вариант, по ключу Google ----
+const GOOGLE_TTS_MODEL = 'gemini-3.8-flash-tts';
+const GOOGLE_VOICES = [
+  { id: 'Kore', gender: 'female', desc: 'Уверенный, собранный' },
+  { id: 'Sulafat', gender: 'female', desc: 'Тёплый' },
+  { id: 'Vindemiatrix', gender: 'female', desc: 'Мягкий, бережный' },
+  { id: 'Aoede', gender: 'female', desc: 'Лёгкий, воздушный' },
+  { id: 'Achernar', gender: 'female', desc: 'Тихий, нежный' },
+  { id: 'Leda', gender: 'female', desc: 'Молодой' },
+  { id: 'Charon', gender: 'male', desc: 'Ровный, дикторский' },
+  { id: 'Sadaltager', gender: 'male', desc: 'Рассказчик, знающий' },
+  { id: 'Achird', gender: 'male', desc: 'Дружелюбный' },
+  { id: 'Orus', gender: 'male', desc: 'Твёрдый' },
+  { id: 'Algenib', gender: 'male', desc: 'С хрипотцой' },
+  { id: 'Puck', gender: 'male', desc: 'Бодрый' }
+];
+const GOOGLE_STYLE = {
+  expressive: 'expressive, emotional audiobook narration with a lively rhythm',
+  neutral: 'clear, even audiobook narration',
+  calm: 'calm, soft, unhurried bedtime reading with gentle pauses'
+};
+const GOOGLE_SAMPLE = 'Здравствуйте! Я прочитаю вам главу из вашей книги.';
+// пометки ElevenLabs → короткие пометки Google; остальное убираем, чтобы не прочиталось вслух
+function toGoogleMarkup(text) {
+  return String(text || '')
+    .replace(/\[(?:short |long )?pause\]|<break[^>]*\/?>/gi, ' <short pause> ')
+    .replace(/\[(?:sighs?|exhales?)\]/gi, ' <sigh> ')
+    .replace(/\[(?:laughs?|chuckles?)\]/gi, ' <laugh> ')
+    .replace(/\[[^\]\n]{1,40}\]/g, ' ')
+    .replace(/<(?!(?:short pause|sigh|laugh)>)[^<>\n]{1,40}>/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ').replace(/ +\n/g, '\n').trim();
+}
+function b64ToBytes(b64) { const bin = atob(b64); const u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i); return u8; }
+// WAV от Google → звук без заголовка + формат (бывает и «сырой» звук audio/L16)
+function wavPcm(bytes, mime) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); const tag = o => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+  if (bytes.length > 12 && tag(0) === 'RIFF') {
+    let pos = 12, fmt = null;
+    while (pos + 8 <= bytes.length) {
+      const id = tag(pos); let size = dv.getUint32(pos + 4, true);
+      if (id === 'fmt ') fmt = { channels: dv.getUint16(pos + 10, true), rate: dv.getUint32(pos + 12, true), bits: dv.getUint16(pos + 22, true) };
+      if (id === 'data') { size = Math.min(size, bytes.length - pos - 8); return Object.assign(fmt || { channels: 1, rate: 24000, bits: 16 }, { pcm: bytes.subarray(pos + 8, pos + 8 + size) }); }
+      pos += 8 + size + (size % 2);
+    }
+    throw new Error('Google прислал звук в непонятном формате. Попробуйте ещё раз.');
+  }
+  const m = /rate=(\d+)/i.exec(mime || ''); return { channels: 1, rate: m ? +m[1] : 24000, bits: 16, pcm: bytes };
+}
+function wavBlob(pcms, f) {
+  const len = pcms.reduce((n, p) => n + p.length, 0); const buf = new ArrayBuffer(44 + len); const dv = new DataView(buf); const u8 = new Uint8Array(buf);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) u8[o + i] = t.charCodeAt(i); };
+  w(0, 'RIFF'); dv.setUint32(4, 36 + len, true); w(8, 'WAVE'); w(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+  dv.setUint16(22, f.channels, true); dv.setUint32(24, f.rate, true); dv.setUint32(28, f.rate * f.channels * f.bits / 8, true); dv.setUint16(32, f.channels * f.bits / 8, true); dv.setUint16(34, f.bits, true);
+  w(36, 'data'); dv.setUint32(40, len, true); let off = 44; for (const p of pcms) { u8.set(p, off); off += p.length; }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+async function googleSpeak(text, voice, manner) {
+  const s = getSettings();
+  if (!s.apiKey) throw new Error('Не задан ключ Google. Вставьте его в «Настройках»: тот же ключ, что для картинок.');
+  const url = s.baseUrl + '/v1beta/models/' + GOOGLE_TTS_MODEL + ':generateContent';
+  const part = { text: text }; if (GOOGLE_STYLE[manner]) part.speechMetadata = { style: GOOGLE_STYLE[manner] };
+  const body = { contents: [{ parts: [part] }], generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Kore' } } } } };
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try { res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': s.apiKey }, body: JSON.stringify(body) }); }
+    catch (e) { throw new Error(friendly(new Error('NETWORK'))); }
+    if (!res.ok) {
+      if ((res.status === 429 || res.status >= 500) && attempt < 3) { await new Promise(r => setTimeout(r, 2500 * attempt)); continue; }
+      let detail = ''; try { const j = await res.json(); detail = (j.error && j.error.message) || ''; } catch (e) { /* без деталей */ }
+      const err = new Error('HTTP'); err.status = res.status; err.detail = detail; throw new Error(friendly(err));
+    }
+    const j = await res.json(); const c = (j.candidates || [])[0] || {};
+    for (const p of ((c.content || {}).parts || [])) if (p.inlineData && p.inlineData.data) return wavPcm(b64ToBytes(p.inlineData.data), p.inlineData.mimeType);
+    if (attempt < 2) continue;
+    throw new Error('Google не прислал звук' + (c.finishReason ? ' (' + c.finishReason + ')' : '') + '. Попробуйте ещё раз или возьмите фрагмент покороче.');
+  }
+}
+async function googleSpeakAll(text, voice, manner, onProgress) {
+  const chunks = splitForTts(toGoogleMarkup(text), 2000); if (!chunks.length) throw new Error('Нечего озвучивать: текст пустой');
+  const pcms = []; let fmt = null;
+  for (let i = 0; i < chunks.length; i++) {
+    if (onProgress) onProgress(i + 1, chunks.length);
+    const r = await googleSpeak(chunks[i], voice, manner);
+    if (!fmt) fmt = r; else if (r.rate !== fmt.rate || r.channels !== fmt.channels || r.bits !== fmt.bits) throw new Error('Части озвучки пришли в разном формате. Попробуйте ещё раз.');
+    if (pcms.length) pcms.push(new Uint8Array(Math.round(fmt.rate * 0.4) * fmt.channels * fmt.bits / 8)); // пауза 0,4 с между частями
+    pcms.push(r.pcm);
+  }
+  return { blob: wavBlob(pcms, fmt), chunks: chunks.length };
+}
+const googlePreviews = new Map();
+async function googlePreviewUrl(voice) {
+  if (!googlePreviews.has(voice)) {
+    const r = await googleSpeak(GOOGLE_SAMPLE, voice, 'neutral');
+    googlePreviews.set(voice, URL.createObjectURL(wavBlob([r.pcm], r)));
+  }
+  return googlePreviews.get(voice);
 }
 
 // ---- глава с иллюстрациями (собирается прямо в браузере) ----
@@ -507,6 +605,14 @@ const Store = {
   },
   async deleteVoice(id) { if (this.mode === 'server') return this.req('DELETE', 'eleven/voices/' + encodeURIComponent(id)); await elevenFetch('/v1/voices/' + encodeURIComponent(id), { method: 'DELETE' }); this.voicesCache = null; return { ok: true }; },
   async tts(body) {
+    if (body.engine === 'google') {
+      if (this.mode === 'server') throw new Error('Озвучка Google работает в мастерской (на сайте). Здесь читает ElevenLabs.');
+      const g = await googleSpeakAll(body.text, body.voice_id, body.manner, body.onProgress);
+      const recG = { id: 'aud_' + uid(), ts: Date.now(), chapter_id: body.chapter_id || '', chapter_title: body.chapter_title || '', title: body.title || 'Озвучка', voice_id: body.voice_id, voice_name: body.voice_name || body.voice_id,
+        model_id: GOOGLE_TTS_MODEL, manner: body.manner || 'neutral', chars: body.text.length, text: body.text, mime: 'audio/wav', blob: g.blob };
+      await LocalDB.put('audio', recG); this.persist();
+      return Object.assign(this.mediaRow(recG), { chunks: g.chunks });
+    }
     if (this.mode === 'server') return this.req('POST', 'audio/tts', body);
     const model = body.model_id || getSettings().elevenModel;
     const chunks = splitForTts(body.text); if (!chunks.length) throw new Error('Нечего озвучивать: текст пустой');
@@ -601,10 +707,10 @@ function renderBookDependent() {
 }
 
 // ================= настройки =================
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', baseUrl: 'https://generativelanguage.googleapis.com', thinking: 'auto', elevenKey: '', imageModel: 'gemini-nano-banana-2.1', elevenModel: 'eleven_v4', textHome: 'here', claudeUrl: '' };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', baseUrl: 'https://generativelanguage.googleapis.com', thinking: 'auto', elevenKey: '', imageModel: 'gemini-nano-banana-2.1', elevenModel: 'eleven_v4', textHome: 'here', claudeUrl: '', ttsEngine: 'eleven', googleVoice: 'Kore' };
 function getSettings() {
   const cfg = window.CONFIG || {}; const ls = settingsMem || {}; const s = Object.assign({}, DEFAULTS);
-  ['apiKey', 'model', 'baseUrl', 'thinking', 'elevenKey', 'imageModel', 'elevenModel', 'textHome', 'claudeUrl'].forEach(k => { if (cfg[k]) s[k] = cfg[k]; if (ls[k]) s[k] = ls[k]; });
+  ['apiKey', 'model', 'baseUrl', 'thinking', 'elevenKey', 'imageModel', 'elevenModel', 'textHome', 'claudeUrl', 'ttsEngine', 'googleVoice'].forEach(k => { if (cfg[k]) s[k] = cfg[k]; if (ls[k]) s[k] = ls[k]; });
   s.elevenSource = ls.elevenKey ? 'app' : (cfg.elevenKey ? 'file' : 'none');
   s.apiKey = String(s.apiKey).trim(); s.model = String(s.model).trim(); s.baseUrl = String(s.baseUrl).trim().replace(/\/+$/, '');
   s.keySource = ls.apiKey ? 'app' : (cfg.apiKey ? 'file' : 'none');
@@ -1525,8 +1631,28 @@ function initAudio() {
   const manner = optionGroup($('#audManner'), modesOf(P.narrationManners), { onChange: () => refreshHandoff() });
   const tp = targetPicker($('#audTarget'));
   let voices = [], usage = null, selected = null, scriptTarget = null;
+  const canGoogle = direct && Store.mode !== 'server';
+  let engine = canGoogle && getSettings().ttsEngine === 'google' ? 'google' : 'eleven';
+  $('#audEngine').classList.toggle('hidden', !canGoogle);
+  if (canGoogle) optionGroup($('#audEngine'), [
+    { id: 'eleven', label: 'ElevenLabs', hint: 'Основной: живые голоса и ваш клон' },
+    { id: 'google', label: 'Google', hint: 'Запасной: по ключу Google, как картинки' }
+  ], { selected: [engine], onChange: v => { engine = v; settingsMem.ttsEngine = v; Store.saveSettings(settingsMem); selected = null; showEngine(); updateCost($('#audScript').value.length); } });
+  function showEngine() {
+    const det = $('#voiceCreate').closest('details'); if (det) det.classList.toggle('hidden', engine === 'google');
+    if (engine === 'google') {
+      voices = GOOGLE_VOICES.map(v => ({ id: v.id, name: v.id, gender: v.gender, description: v.desc, category: 'google', engine: 'google', preview: googlePreviews.get(v.id) || '' }));
+      usage = null; renderVoices();
+      $('#audioUsage').innerHTML = 'Google Gemini: платится с баланса Google по тому же ключу, что и картинки. Примерно 1–2 цента за минуту речи. Свой голос здесь создать нельзя — это умеет только ElevenLabs.';
+    } else { $('#audioUsage').textContent = ''; loadVoices(false); }
+  }
   function paintSelected() { $$('#voiceList .voice-card').forEach(c => { const on = selected && c.dataset.id === selected.id; c.classList.toggle('on', !!on); const b = $('.b-pick', c); if (b) { b.textContent = on ? 'Выбран' : 'Выбрать'; b.classList.toggle('on', !!on); } }); }
-  function preview(v, btn) {
+  async function preview(v, btn) {
+    if (v.engine === 'google' && !v.preview) {
+      btn.textContent = '… готовлю'; btn.disabled = true;
+      try { v.preview = await googlePreviewUrl(v.id); } catch (e) { btn.textContent = '▶ Прослушать'; btn.disabled = false; toast(e.message || String(e), 7000); return; }
+      btn.disabled = false;
+    }
     if (!v.preview) { toast('У этого голоса нет образца'); return; }
     if (!voicePreviewEl) { voicePreviewEl = document.createElement('audio'); voicePreviewEl.onended = () => $$('.b-play').forEach(b => b.textContent = '▶ Прослушать'); }
     if (voicePreviewEl.src === v.preview && !voicePreviewEl.paused) { voicePreviewEl.pause(); btn.textContent = '▶ Прослушать'; return; }
@@ -1537,20 +1663,21 @@ function initAudio() {
     const card = el('div', 'voice-card'); card.dataset.id = v.id;
     const parts = String(v.name || '').split(' - ');
     const cloneBlocked = v.category === 'cloned' && usage && usage.can_use_instant_voice_cloning === false;
-    const meta = [v.gender === 'female' ? 'женский' : v.gender === 'male' ? 'мужской' : '', v.accent ? v.accent : '', v.category === 'cloned' ? 'ваш клон' : v.category === 'generated' ? 'создан вами' : v.category === 'professional' ? 'из библиотеки' : '', cloneBlocked ? '⚠ на вашем тарифе ElevenLabs клоны недоступны' : ''].filter(Boolean).join(' · ');
+    const meta = [v.gender === 'female' ? 'женский' : v.gender === 'male' ? 'мужской' : '', v.accent ? v.accent : '', v.engine === 'google' ? 'Google' : '', v.category === 'cloned' ? 'ваш клон' : v.category === 'generated' ? 'создан вами' : v.category === 'professional' ? 'из библиотеки' : '', cloneBlocked ? '⚠ на вашем тарифе ElevenLabs клоны недоступны' : ''].filter(Boolean).join(' · ');
     card.innerHTML = '<div class="voice-name">' + esc(parts[0]) + '</div><div class="voice-desc">' + esc(parts.slice(1).join(' - ') || v.description || '') + (meta ? '<br>' + esc(meta) : '') + '</div>' +
       '<div class="btns"><button type="button" class="btn-sm b-play">▶ Прослушать</button><button type="button" class="btn-sm b-pick">Выбрать</button>' + (v.category === 'cloned' || v.category === 'generated' ? '<button type="button" class="btn-sm b-del" style="color:#c0392b">Удалить</button>' : '') + '</div>';
     $('.b-play', card).onclick = () => preview(v, $('.b-play', card));
-    $('.b-pick', card).onclick = () => { if (cloneBlocked) { toast('Этот голос — клон, а на тарифе pay-as-you-go ElevenLabs клоны не озвучивают. Нужен тариф Starter или выше.', 6000); return; } selected = v; paintSelected(); };
+    $('.b-pick', card).onclick = () => { if (cloneBlocked) { toast('Этот голос — клон, а на тарифе pay-as-you-go ElevenLabs клоны не озвучивают. Нужен тариф Starter или выше.', 6000); return; } selected = v; if (v.engine === 'google') { settingsMem.googleVoice = v.id; Store.saveSettings(settingsMem); } paintSelected(); };
     const del = $('.b-del', card);
     if (del) del.onclick = async () => { if (!await ask('Удалить голос «' + v.name + '» из вашего аккаунта ElevenLabs?', { ok: 'Удалить', danger: true })) return; try { await Store.deleteVoice(v.id); toast('Голос удалён'); if (selected && selected.id === v.id) selected = null; loadVoices(true); } catch (e) { toast(e.message, 6000); } };
     return card;
   }
   function renderVoices() {
     const box = $('#voiceList'); box.innerHTML = '';
+    const isG = engine === 'google';
     const mine = voices.filter(v => v.category === 'cloned' || v.category === 'generated');
-    const female = voices.filter(v => v.category === 'premade' && v.gender === 'female').slice(0, 5);
-    const male = voices.filter(v => v.category === 'premade' && v.gender === 'male').slice(0, 5);
+    const female = voices.filter(v => (isG || v.category === 'premade') && v.gender === 'female').slice(0, isG ? 6 : 5);
+    const male = voices.filter(v => (isG || v.category === 'premade') && v.gender === 'male').slice(0, isG ? 6 : 5);
     const used = new Set(mine.concat(female, male).map(v => v.id));
     const others = voices.filter(v => !used.has(v.id));
     [['Ваши голоса', mine], ['Женские', female], ['Мужские', male]].forEach(([title, list]) => {
@@ -1558,8 +1685,9 @@ function initAudio() {
     });
     if (others.length) { const d = el('details', 'adv'); d.innerHTML = '<summary>Ещё голоса из вашей библиотеки (' + others.length + ')</summary>'; const g = el('div', 'voice-grid'); g.style.marginTop = '10px'; others.forEach(v => g.appendChild(voiceCard(v))); d.appendChild(g); box.appendChild(d); }
     if (!voices.length) box.innerHTML = '<div class="muted">Голоса не загрузились. Проверьте ключ ElevenLabs в «Настройках».</div>';
-    if (!selected && voices.length) selected = male.find(v => /George/i.test(v.name)) || male[0] || female[0] || voices[0];
+    if (!selected && voices.length) selected = isG ? (voices.find(v => v.id === getSettings().googleVoice) || female[0] || voices[0]) : (male.find(v => /George/i.test(v.name)) || male[0] || female[0] || voices[0]);
     paintSelected();
+    if (isG) return;
     if (usage && usage.character_limit) {
       const left = Math.max(0, (usage.character_limit || 0) - (usage.character_count || 0));
       $('#audioUsage').innerHTML = 'ElevenLabs: тариф <b>' + esc(usage.tier || '?') + '</b> · осталось <b>' + fmtNum(left) + '</b> из ' + fmtNum(usage.character_limit) + ' знаков' + (usage.can_use_instant_voice_cloning ? '' : ' · <span style="color:#b7791f">клонирование голоса на этом тарифе недоступно</span>');
@@ -1573,6 +1701,7 @@ function initAudio() {
   }
   function showScript(text, target) { scriptTarget = target; $('#audScript').value = text; $('#audScriptStep').classList.remove('hidden'); $('#audScriptStep').scrollIntoView({ behavior: 'smooth', block: 'start' }); updateCost(text.length); refreshHandoff(); }
   function updateCost(n) {
+    if (engine === 'google' && direct) { const mins = n / 900; $('#audStatus').textContent = n ? fmtNum(n) + ' знаков ≈ ' + (mins < 1 ? 'меньше минуты' : Math.round(mins) + ' мин') + ' речи · около ' + Math.max(1, Math.round(mins * 1.5)) + ' ¢ с баланса Google' : ''; return; }
     const lim = usage && usage.character_limit ? usage.character_limit : 0;
     $('#audStatus').textContent = n ? fmtNum(n) + ' знаков' + (lim ? ' ≈ ' + Math.max(1, Math.round(n / lim * 100)) + '% месячного лимита' : '') : '';
   }
@@ -1582,13 +1711,17 @@ function initAudio() {
     const plain = text.replace(/\[[^\]]*\]|<break[^>]*>/g, '').replace(/\s+/g, ' ').replace(/^[«"'“„\s]+/, '').trim();
     return (ch.title || (target && target.label) || 'Озвучка') + ': «' + plain.slice(0, 50) + (plain.length > 50 ? '…' : '') + '»';
   }
-  async function confirmLength(n) { if (n <= 6000) return true; return ask('Текст длинный: ' + fmtNum(n) + ' знаков. Озвучка потратит заметную часть месячного лимита ElevenLabs. Продолжить?', { ok: 'Продолжить' }); }
+  async function confirmLength(n) {
+    if (n <= 6000) return true;
+    if (engine === 'google' && direct) { const mins = Math.round(n / 900); return ask('Текст длинный: ' + fmtNum(n) + ' знаков — примерно ' + mins + ' мин озвучки, около ' + Math.max(1, Math.round(mins * 1.5)) + ' центов с баланса Google. Озвучка займёт несколько минут. Продолжить?', { ok: 'Продолжить' }); }
+    return ask('Текст длинный: ' + fmtNum(n) + ' знаков. Озвучка потратит заметную часть месячного лимита ElevenLabs. Продолжить?', { ok: 'Продолжить' });
+  }
   function tooLongForHandoff(n) { if (handoff && n > HANDOFF_MAX) { toast('Для озвучки выберите фрагмент до 20 000 знаков: это почти весь месячный лимит ElevenLabs.', 6000); return true; } return false; }
   if (handoff) {
     // claude.ai: интонации расставляет Claude по подписке, читает мастерская
     $('#voiceList').closest('.step').classList.add('hidden'); $('#audGallery').closest('.step').classList.add('hidden');
     $('#audSpeakBtn').classList.add('hidden'); $('#audHandoff').classList.remove('hidden');
-    const ai = $('#audModeInfo'); ai.innerHTML = 'Здесь Claude расставляет интонации по вашей подписке. Читает ElevenLabs в мастерской: она откроется в новой вкладке, там выберите голос и нажмите «Озвучить». Записи хранятся в мастерской.'; ai.classList.remove('hidden');
+    const ai = $('#audModeInfo'); ai.innerHTML = 'Здесь Claude расставляет интонации по вашей подписке. Читает мастерская: ElevenLabs или запасной Google. Она откроется в новой вкладке, там выберите голос и нажмите «Озвучить». Записи хранятся в мастерской.'; ai.classList.remove('hidden');
     refreshHandoff = handoffLink($('#audHandoff'), () => {
       const text = $('#audScript').value.trim(); const ch = chapterOf(scriptTarget, scriptTarget && scriptTarget.text);
       return { v: 1, kind: 'speak', text, manner: manner.get(), chapter_id: ch.id, chapter_title: ch.title, title: recordTitle(text, scriptTarget), claudeUrl: (window.CONFIG || {}).claudeUrl || '' };
@@ -1603,7 +1736,7 @@ function initAudio() {
     if (tooLongForHandoff(target.text.length)) return;
     if (!await confirmLength(target.text.length)) return;
     const btn = $('#audPrepBtn'); btn.disabled = true; $('#audPrepStatus').textContent = 'Расставляю интонации…';
-    try { const script = await llmText(P.narrationScript({ text: target.text, manner: manner.get(), model: getSettings().elevenModel }), { bare: true }); showScript(script.trim(), target); $('#audPrepStatus').textContent = ''; }
+    try { const script = await llmText(P.narrationScript({ text: target.text, manner: manner.get(), model: engine === 'google' && direct ? 'google' : getSettings().elevenModel }), { bare: true }); showScript(script.trim(), target); $('#audPrepStatus').textContent = ''; }
     catch (e) { $('#audPrepStatus').textContent = ''; toast(friendly(e), 6000); }
     btn.disabled = false;
   };
@@ -1618,12 +1751,15 @@ function initAudio() {
     if (!selected) { toast('Сначала выберите голос'); return; }
     const text = $('#audScript').value.trim(); if (!text) { toast('Текст пустой'); return; }
     const ch = chapterOf(scriptTarget, scriptTarget && scriptTarget.text);
-    const body = { voice_id: selected.id, voice_name: String(selected.name).split(' - ')[0], text, model_id: getSettings().elevenModel, manner: manner.get(), chapter_id: ch.id, chapter_title: ch.title, title: recordTitle(text, scriptTarget) };
+    const isG = engine === 'google';
+    if (isG !== (selected.engine === 'google')) { toast('Сначала выберите голос'); return; }
+    const body = { engine: isG ? 'google' : 'eleven', voice_id: selected.id, voice_name: isG ? selected.id + ' (Google)' : String(selected.name).split(' - ')[0], text, model_id: isG ? GOOGLE_TTS_MODEL : getSettings().elevenModel, manner: manner.get(), chapter_id: ch.id, chapter_title: ch.title, title: recordTitle(text, scriptTarget),
+      onProgress: (i, n) => { $('#audStatus').textContent = 'Озвучиваю голосом Google… ' + (n > 1 ? 'часть ' + i + ' из ' + n : 'обычно 10–40 секунд'); } };
     const btn = $('#audSpeakBtn'); btn.disabled = true; $('#audStatus').textContent = 'Озвучиваю… примерно ' + Math.max(10, Math.round(text.length / 60)) + ' секунд';
     try {
       const row = await Store.tts(body);
       $('#audResult').innerHTML = ''; $('#audResult').appendChild(audioItem(row, true)); $('#audResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
-      $('#audStatus').textContent = 'Готово — запись сохранена'; renderAudioGallery(); refreshAssets(); loadVoices(true);
+      $('#audStatus').textContent = 'Готово — запись сохранена'; renderAudioGallery(); refreshAssets(); if (!isG) loadVoices(true);
     } catch (e) { $('#audStatus').textContent = ''; toast(e.message || String(e), 8000); }
     btn.disabled = false;
   };
@@ -1631,7 +1767,7 @@ function initAudio() {
     const it = el('div', 'audio-item');
     it.innerHTML = '<div><b>' + esc(row.title || 'Озвучка') + '</b><div class="muted small">голос: ' + esc(row.voice_name || '') + ' · ' + fmtNum(row.chars || 0) + ' знаков · ' + esc(row.model_id || '') + ' · ' + fmtDate(row.ts) + '</div></div>' +
       '<audio controls preload="metadata" src="' + esc(row.url) + '"></audio>' +
-      '<div class="btns"><a class="btn-sm" href="' + esc(row.url) + '" download="' + esc(safeName(row.title || 'озвучка') + '.mp3') + '">Скачать mp3</a>' + (row.text ? '<button type="button" class="btn-sm b-text">Текст</button>' : '') + '<button type="button" class="btn-sm b-del" style="color:#c0392b">Удалить</button></div><div class="preview hidden"></div>';
+      '<div class="btns"><a class="btn-sm" href="' + esc(row.url) + '" download="' + esc(safeName(row.title || 'озвучка') + (/wav/.test(row.mime || '') ? '.wav' : '.mp3')) + '">Скачать ' + (/wav/.test(row.mime || '') ? 'wav' : 'mp3') + '</a>' + (row.text ? '<button type="button" class="btn-sm b-text">Текст</button>' : '') + '<button type="button" class="btn-sm b-del" style="color:#c0392b">Удалить</button></div><div class="preview hidden"></div>';
     const bt = $('.b-text', it); if (bt) bt.onclick = () => { const pv = $('.preview', it); pv.textContent = row.text; pv.classList.toggle('hidden'); };
     $('.b-del', it).onclick = async () => { if (!await ask('Удалить эту запись?', { ok: 'Удалить', danger: true })) return; try { await Store.deleteAudio(row.id); } catch (e) { toast('Не удалось удалить: ' + e.message); return; } it.remove(); renderAudioGallery(); refreshAssets(); };
     if (fresh) { const a = $('audio', it); a.autoplay = true; }
@@ -1658,7 +1794,7 @@ function initAudio() {
     btn.disabled = false;
   };
   audUI = { manner, showScript };
-  if (direct) { loadVoices(false); renderAudioGallery(); }
+  if (direct) { showEngine(); renderAudioGallery(); }
 }
 
 // ---- приём задания со страницы claude.ai (мастерская)
