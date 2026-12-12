@@ -63,12 +63,13 @@
     <section class="section hidden" id="sec-translate">
       <h1>🌍 Перевод</h1>
       <p class="lead">Перевод главы или фрагмента на другой язык. Длинный текст помощник переводит по частям и склеивает — просто подождите, пока закончит.</p>
+      <div id="trEngineInfo" class="hint-box hidden" style="margin-bottom:14px"></div>
       <div class="step"><div class="step-title"><span class="num">1</span>На какой язык?</div><div id="trLangs"></div>
         <div id="trOtherWrap" class="hidden" style="margin-top:12px"><input type="text" id="trOther" placeholder="Напишите язык, например: японский"></div></div>
       <div class="step"><div class="step-title"><span class="num">2</span>Как переводить?</div><div id="trStyle"></div></div>
       <div class="step"><div class="step-title"><span class="num">3</span>Что переводить?</div><div id="trTarget"></div>
         <label class="check" style="margin-top:12px"><input type="checkbox" id="trNotes"> <span>Добавить в конце советы переводчика: что в тексте сложно перевести и как переданы имена</span></label></div>
-      <div class="run-row"><button class="btn-primary" id="trRun">Перевести</button></div>
+      <div class="run-row"><a class="btn-primary hidden" id="trHandoff" href="#" target="_blank" rel="noopener">Перевести в мастерской →</a><button class="btn-primary" id="trRun">Перевести</button></div>
       <div id="trResult"></div>
     </section>
 
@@ -284,6 +285,11 @@
         </label>
         <div class="muted small" id="setElevenSource"></div>
         <div class="muted small">Где взять ключ ElevenLabs: <a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" rel="noopener">elevenlabs.io → настройки → API Keys</a>. Нужен ключ, который начинается с sk_.</div>
+        <label class="field" style="margin-top:14px"><span>Ключ Claude API (для перевода, начинается с sk-ant-)</span>
+          <div style="display:flex;gap:8px"><input type="password" id="setAnthropic" placeholder="Вставьте ключ Claude API" autocomplete="off"><button class="btn" id="setAnthropicShow" type="button">Показать</button></div>
+        </label>
+        <div class="muted small" id="setAnthropicSource"></div>
+        <div class="muted small">С этим ключом раздел «Перевод» работает на модели Claude Fable 5.2 и оплачивается с вашего баланса Anthropic. Где взять ключ: <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">platform.claude.com → API keys</a>.</div>
         <label class="field" style="margin-top:14px"><span>Модель</span>
           <select id="setModel">
             <option value="gemini-3.8-flash">Gemini 3.8 Flash — рекомендуется</option>
@@ -377,8 +383,8 @@
 <div id="toast" class="toast hidden"></div>
 
 <script src="config.js?v=5937e846"></script>
-<script src="prompts.js?v=156cbf38"></script>
+<script src="prompts.js?v=a6a7462a"></script>
 <script src="docx.js?v=5b2ce0b0"></script>
-<script src="app.js?v=b28dae22"></script>
+<script src="app.js?v=8239ce17"></script>
 </body>
 </html>

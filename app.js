@@ -707,11 +707,12 @@ function renderBookDependent() {
 }
 
 // ================= настройки =================
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', baseUrl: 'https://generativelanguage.googleapis.com', thinking: 'auto', elevenKey: '', imageModel: 'gemini-nano-banana-2.1', elevenModel: 'eleven_v4', textHome: 'here', claudeUrl: '', ttsEngine: 'eleven', googleVoice: 'Kore' };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', baseUrl: 'https://generativelanguage.googleapis.com', thinking: 'auto', elevenKey: '', imageModel: 'gemini-nano-banana-2.1', elevenModel: 'eleven_v4', textHome: 'here', claudeUrl: '', ttsEngine: 'eleven', googleVoice: 'Kore', anthropicKey: '' };
 function getSettings() {
   const cfg = window.CONFIG || {}; const ls = settingsMem || {}; const s = Object.assign({}, DEFAULTS);
-  ['apiKey', 'model', 'baseUrl', 'thinking', 'elevenKey', 'imageModel', 'elevenModel', 'textHome', 'claudeUrl', 'ttsEngine', 'googleVoice'].forEach(k => { if (cfg[k]) s[k] = cfg[k]; if (ls[k]) s[k] = ls[k]; });
+  ['apiKey', 'model', 'baseUrl', 'thinking', 'elevenKey', 'imageModel', 'elevenModel', 'textHome', 'claudeUrl', 'ttsEngine', 'googleVoice', 'anthropicKey'].forEach(k => { if (cfg[k]) s[k] = cfg[k]; if (ls[k]) s[k] = ls[k]; });
   s.elevenSource = ls.elevenKey ? 'app' : (cfg.elevenKey ? 'file' : 'none');
+  s.anthropicSource = ls.anthropicKey ? 'app' : (cfg.anthropicKey ? 'file' : 'none'); s.anthropicKey = String(s.anthropicKey || '').trim();
   s.apiKey = String(s.apiKey).trim(); s.model = String(s.model).trim(); s.baseUrl = String(s.baseUrl).trim().replace(/\/+$/, '');
   s.keySource = ls.apiKey ? 'app' : (cfg.apiKey ? 'file' : 'none');
   return s;
@@ -824,7 +825,8 @@ async function sampleText(prompt, tier, signal) {
   try { const r = await Store.sample(prompt, { modelTier: tier || 'default', cache: false, signal }); return r.text; }
   catch (e) { throw sampleError(e); }
 }
-async function callModel({ systemText, userText, turns, onChunk, signal, tier }) {
+async function callModel({ systemText, userText, turns, onChunk, signal, tier, engine }) {
+  if (engine === 'anthropic') return callAnthropic({ systemText, userText, onChunk, signal });
   if (Engine.kind() === 'gemini') {
     const contents = turns ? turns : [{ role: 'user', parts: [{ text: userText }] }];
     return callGemini({ systemText, contents, onChunk, signal });
@@ -841,6 +843,47 @@ async function callModel({ systemText, userText, turns, onChunk, signal, tier })
     const r = await Store.sample(input, { onText: u => { if (u.delta) onChunk(u.delta); }, signal, modelTier: tier || Engine.tier(), cache: false });
     return { finishReason: r.truncated ? 'MAX_TOKENS' : 'STOP', blocked: null };
   } catch (e) { throw sampleError(e); }
+}
+
+// ---- перевод: Claude Fable 5.2 по ключу Claude API, прямо из браузера ----
+const CLAUDE_TRANSLATE_MODEL = 'claude-fable-5-2';
+function claudeApiReady() { return Store.mode !== 'cloud' && !!getSettings().anthropicKey; }
+function claudeApiError(status, j) {
+  const e = (j && j.error) || {}; const msg = String(e.message || '');
+  if (status === 401) return 'Ключ Claude API не подходит. Проверьте его в «Настройках».';
+  if (/credit balance|billing|insufficient/i.test(msg) || status === 402) return 'На балансе Claude API закончились деньги. Пополните его в кабинете Anthropic: platform.claude.com.';
+  if (status === 403) return 'У этого ключа Claude API нет доступа к модели Fable 5.2.' + (msg ? ' (' + msg + ')' : '');
+  if (status === 429) return 'Слишком много запросов к Claude API. Подождите минуту и попробуйте снова.';
+  if (status === 529 || status >= 500 || e.type === 'overloaded_error') return 'Claude сейчас перегружен. Попробуйте через минуту.';
+  return 'Claude API: ' + (msg || ('ошибка ' + status));
+}
+async function callAnthropic({ systemText, userText, onChunk, signal }) {
+  const body = { model: CLAUDE_TRANSLATE_MODEL, max_tokens: 64000, stream: true, output_config: { effort: 'high' }, fallbacks: 'default',
+    system: systemText, messages: [{ role: 'user', content: userText }] };
+  let res;
+  try {
+    res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal, body: JSON.stringify(body), headers: {
+      'content-type': 'application/json', 'x-api-key': getSettings().anthropicKey, 'anthropic-version': '2026-10-21',
+      'anthropic-beta': 'server-side-fallback-2026-07-01', 'anthropic-dangerous-direct-browser-access': 'true' } });
+  } catch (e) { if (e.name === 'AbortError') throw e; throw new Error('Нет связи с Claude API. Проверьте интернет и попробуйте ещё раз.'); }
+  if (!res.ok) { let j = null; try { j = await res.json(); } catch (e) { /* без деталей */ } throw new Error(claudeApiError(res.status, j)); }
+  const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '', stop = null;
+  for (;;) {
+    const { value, done } = await reader.read(); if (done) break;
+    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const evt = buf.slice(0, i); buf = buf.slice(i + 2);
+      const data = evt.split('\n').filter(l => l.indexOf('data:') === 0).map(l => l.slice(5).trim()).join('');
+      if (!data) continue;
+      let d; try { d = JSON.parse(data); } catch (e) { continue; }
+      if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'text_delta') onChunk(d.delta.text || '');
+      else if (d.type === 'message_delta' && d.delta && d.delta.stop_reason) stop = d.delta.stop_reason;
+      else if (d.type === 'error') throw new Error(claudeApiError(0, d));
+    }
+  }
+  if (stop === 'refusal') return { finishReason: 'STOP', blocked: 'Claude отказался переводить этот фрагмент' };
+  return { finishReason: stop === 'max_tokens' ? 'MAX_TOKENS' : 'STOP', blocked: null };
 }
 
 // ---- материалы рукописи для режима Claude (весь текст в один запрос не помещается) ----
@@ -919,11 +962,12 @@ function ensureKey() {
 }
 async function runSequence(o) {
   const { section, title, box, button, steps, systemExtra, history } = o;
-  if (!ensureKey() || !steps.length) return null;
+  if ((o.engine !== 'anthropic' && !ensureKey()) || !steps.length) return null;
   const ctrl = o.ctrl || new AbortController();
   if (o.started) box.setController(ctrl); else box.start(title, ctrl);
   if (button) button.disabled = true;
-  const base = (Engine.kind() === 'claude' ? P.system(book, notes, sysOpts({ manuscript: 'none' })) : P.system(book, notes, sysOpts())) + (systemExtra ? '\n\n' + systemExtra : '');
+  const lean = o.engine === 'anthropic' || Engine.kind() === 'claude'; // Claude API: без всей рукописи, чтобы не платить за лишний текст
+  const base = (lean ? P.system(book, notes, sysOpts({ manuscript: 'none' })) : P.system(book, notes, sysOpts())) + (systemExtra ? '\n\n' + systemExtra : '');
   let stopped = false, failed = false;
   try {
     for (let i = 0; i < steps.length; i++) {
@@ -931,7 +975,7 @@ async function runSequence(o) {
       if (i > 0) box.append(st.prefix != null ? st.prefix : '\n\n');
       if (st.lead) box.append(st.lead);
       const sys = base + (st.context ? '\n\n' + st.context : '');
-      const r = await callModel({ systemText: sys, userText: st.prompt, signal: ctrl.signal, tier: st.tier, onChunk: t => box.append(t) });
+      const r = await callModel({ systemText: sys, userText: st.prompt, signal: ctrl.signal, tier: st.tier, engine: o.engine, onChunk: t => box.append(t) });
       if (r.blocked) box.append('\n\n_(Ответ заблокирован фильтром безопасности: ' + r.blocked + ')_');
       if (r.finishReason === 'MAX_TOKENS') box.append('\n\n_(Ответ оборвался: достигнут предел длины. Попробуйте взять фрагмент поменьше.)_');
     }
@@ -968,6 +1012,7 @@ async function runJob(job) {
   return runSequence({ section: job.section, title: job.title, box: job.box, button: job.button, steps, ctrl, started: true });
 }
 async function runTranslation(o) {
+  if (claudeApiReady()) return runSequence(Object.assign({}, o, { engine: 'anthropic' }));
   if (!ensureKey()) return null;
   if (Engine.kind() === 'gemini') return runSequence(o);
   const ctrl = new AbortController(); o.box.start(o.title, ctrl); if (o.button) o.button.disabled = true;
@@ -1031,13 +1076,14 @@ function targetPicker(container, opts) {
       list.appendChild(lab);
     });
   }
-  function get() {
-    if (mode === 'text') { const t = ta.value.trim(); if (!t) { toast('Вставьте текст в поле или выберите главу из рукописи'); return null; } return { kind: 'text', text: t, label: 'вставленный текст' }; }
+  function get(quiet) {
+    if (mode === 'text') { const t = ta.value.trim(); if (!t) { if (!quiet) toast('Вставьте текст в поле или выберите главу из рукописи'); return null; } return { kind: 'text', text: t, label: 'вставленный текст' }; }
     const chs = book.chapters.filter(c => checked.has(c.id));
-    if (!chs.length) { toast('Отметьте хотя бы одну главу'); return null; }
+    if (!chs.length) { if (!quiet) toast('Отметьте хотя бы одну главу'); return null; }
     return { kind: 'chapters', ids: chs.map(c => c.id), titles: chs.map(c => c.title), text: chs.map(c => c.title + '\n\n' + c.text.trim()).join('\n\n'), label: chs.map(c => c.title).join(', ') };
   }
-  refresh(); const api = { get, refresh }; pickers.push(api); return api;
+  function setText(t) { mode = 'text'; $$('.seg-btn', container).forEach(x => x.classList.toggle('on', x.dataset.m === 'text')); list.classList.add('hidden'); textWrap.classList.remove('hidden'); ta.value = t || ''; }
+  refresh(); const api = { get: () => get(false), peek: () => get(true), refresh, setText }; pickers.push(api); return api;
 }
 function modesOf(obj) { return Object.keys(obj).map(k => ({ id: k, label: obj[k].label, hint: obj[k].hint })); }
 function netLabel(nets) { return nets.map(n => n === 'vk' ? 'ВКонтакте' : 'Telegram').join(' + '); }
@@ -1091,7 +1137,7 @@ function showSection(id, opts) {
 function initNav() {
   const nav = $('#nav'); nav.innerHTML = ''; let sepDone = false;
   const away = textsElsewhere();
-  const shown = SECTIONS.filter(s => !(s.media && Store.mediaKind() === 'none') && !(away && TEXT_SECTIONS.indexOf(s.id) >= 0));
+  const shown = SECTIONS.filter(s => !(s.media && Store.mediaKind() === 'none') && !(away && TEXT_SECTIONS.indexOf(s.id) >= 0 && !(s.id === 'translate' && claudeApiReady())));
   shown.forEach(s => {
     if (s.service && !sepDone) { nav.appendChild(el('div', 'nav-sep')); sepDone = true; }
     const b = el('button', 'nav-btn', '<span class="ic">' + s.icon + '</span><span>' + esc(s.title) + '</span>'); b.type = 'button'; b.dataset.id = s.id; b.onclick = () => showSection(s.id); nav.appendChild(b);
@@ -1107,7 +1153,7 @@ function renumberSteps(sec) { let n = 0; $$('.step', sec).forEach(st => { const 
 function applyTextHome() {
   const away = textsElsewhere(); const cu = getSettings().claudeUrl;
   initNav();
-  if (away && TEXT_SECTIONS.indexOf(currentSection) >= 0) showSection('home');
+  if (away && TEXT_SECTIONS.indexOf(currentSection) >= 0 && !(currentSection === 'translate' && claudeApiReady())) showSection('home');
   const th = $('#textHint');
   if (away) { th.innerHTML = '📝 <b>Тексты</b> готовит Claude на странице claude.ai по вашей подписке: разбор рукописи, посты, письма, задания для картинок и разметку озвучки' + (cu ? '. <a href="' + esc(cu) + '" target="_blank" rel="noopener">Открыть страницу claude.ai</a>' : '') + '. Здесь Nano Banana рисует, а ElevenLabs озвучивает.'; th.classList.remove('hidden'); }
   else th.classList.add('hidden');
@@ -1153,7 +1199,27 @@ function initTranslate() {
     { id: 'literary', label: 'Литературный', hint: 'Естественно и красиво, как написал бы носитель языка' },
     { id: 'literal', label: 'Точный', hint: 'Максимально близко к оригиналу' }]);
   const tp = targetPicker($('#trTarget')); const box = ResultBox($('#trResult'));
+  updateTrInfo();
+  const langNameOf = code => code === 'other' ? $('#trOther').value.trim() : (P.languages.find(l => l.code === code) || {}).name;
+  if (Store.mode === 'cloud' && (window.CONFIG || {}).webUrl) {
+    const a = $('#trHandoff'); a.classList.remove('hidden');
+    const run = $('#trRun'); run.textContent = 'Перевести здесь по подписке'; run.className = 'btn';
+    const refresh = handoffLink(a, () => { const t = tp.peek() || { text: '', label: '' }; const code = og.get();
+      return { v: 1, kind: 'translate', text: t.text, label: t.label, lang: code, langName: langNameOf(code) || '', style: style.get(), notes: $('#trNotes').checked, claudeUrl: (window.CONFIG || {}).claudeUrl || '' }; });
+    ['change', 'input', 'click'].forEach(ev => $('#sec-translate').addEventListener(ev, e => { if (e.target && e.target.closest && e.target.closest('#trHandoff')) return; refresh(); }, true));
+    a.addEventListener('click', e => {
+      const t = tp.peek(); if (!t) { e.preventDefault(); tp.get(); return; }
+      if (og.get() === 'other' && !langNameOf('other')) { e.preventDefault(); toast('Напишите, на какой язык переводить'); return; }
+      if (t.text.length > 200000) { e.preventDefault(); toast('Текст слишком большой для передачи: выберите одну главу.', 6000); }
+    });
+    refresh();
+  }
+  trUI = { fill(obj) {
+    if (obj.lang && obj.lang !== 'other') og.set(obj.lang); else if (obj.langName) { og.set('other'); $('#trOtherWrap').classList.remove('hidden'); $('#trOther').value = obj.langName; }
+    if (obj.style) style.set(obj.style); $('#trNotes').checked = !!obj.notes; tp.setText(String(obj.text || ''));
+  } };
   $('#trRun').onclick = () => {
+    updateTrInfo();
     const target = tp.get(); if (!target) return;
     let langName; const code = og.get();
     if (code === 'other') { langName = $('#trOther').value.trim(); if (!langName) { toast('Напишите, на какой язык переводить'); return; } }
@@ -1163,6 +1229,13 @@ function initTranslate() {
     if ($('#trNotes').checked) steps.push({ status: 'Пишу советы переводчика…', prefix: '\n\n---\n\n## Советы переводчика\n\n', prompt: P.translateNotesOnly({ langName, label: target.label }) });
     runTranslation({ section: 'translate', title: 'Перевод на ' + langName + ': ' + target.label, box, button: $('#trRun'), steps });
   };
+}
+let trUI = null;
+function updateTrInfo() {
+  const info = $('#trEngineInfo'); if (!info) return;
+  if (Store.mode === 'cloud' && (window.CONFIG || {}).webUrl) { info.innerHTML = 'Перевод по вашему ключу Claude API (модель <b>Claude Fable 5.2</b>) делает мастерская: кнопка «Перевести в мастерской» откроет её в новой вкладке, там нажмите «Перевести». Здесь можно перевести и по подписке Claude.'; info.classList.remove('hidden'); return; }
+  if (claudeApiReady()) { info.innerHTML = 'Переводит <b>Claude Fable 5.2</b> по вашему ключу Claude API. Оплата с вашего баланса Anthropic: около 5 центов за страницу, глава размером с первую — около 5 $. Длинный текст переводится частями.'; info.classList.remove('hidden'); }
+  else info.classList.add('hidden');
 }
 // ---- 4. Описание
 function initBlurb() {
@@ -1430,16 +1503,18 @@ function fillSettings() {
   else { $('#setModel').value = 'custom'; $('#setModelCustom').value = s.model; $('#setModelCustomWrap').classList.remove('hidden'); }
   $('#setThinking').value = s.thinking; $('#setBase').value = s.baseUrl;
   $('#setEleven').value = ls.elevenKey || '';
+  if ($('#setAnthropic')) { $('#setAnthropic').value = ls.anthropicKey || ''; $('#setAnthropicSource').textContent = s.anthropicSource === 'app' ? 'Используется ключ Claude, сохранённый в приложении: «Перевод» работает на Claude Fable 5.2.' : s.anthropicSource === 'file' ? 'Используется ключ Claude из файла config.js: «Перевод» работает на Claude Fable 5.2.' : 'Ключ Claude не задан — перевод делает Gemini.'; }
   $('#setElevenSource').textContent = s.elevenSource === 'app' ? 'Используется ключ ElevenLabs, сохранённый в приложении.' : s.elevenSource === 'file' ? 'Используется ключ ElevenLabs из файла config.js.' : 'Ключ ElevenLabs не задан — озвучка не будет работать.';
   $('#setImageModel').value = s.imageModel || ''; $('#setElevenModel').value = s.elevenModel || 'eleven_v4';
   $('#setTextHome').value = s.textHome === 'claude' ? 'claude' : 'here';
 }
 function readSettingsForm() {
   const model = $('#setModel').value === 'custom' ? $('#setModelCustom').value.trim() : $('#setModel').value;
-  return Object.assign({}, settingsMem, { textHome: $('#setTextHome').value === 'claude' ? 'claude' : 'here', apiKey: $('#setKey').value.trim(), model: model || DEFAULTS.model, thinking: $('#setThinking').value, baseUrl: ($('#setBase').value.trim() || DEFAULTS.baseUrl).replace(/\/+$/, ''), elevenKey: $('#setEleven').value.trim(), imageModel: $('#setImageModel').value.trim() || DEFAULTS.imageModel, elevenModel: $('#setElevenModel').value || DEFAULTS.elevenModel });
+  return Object.assign({}, settingsMem, { textHome: $('#setTextHome').value === 'claude' ? 'claude' : 'here', apiKey: $('#setKey').value.trim(), model: model || DEFAULTS.model, thinking: $('#setThinking').value, baseUrl: ($('#setBase').value.trim() || DEFAULTS.baseUrl).replace(/\/+$/, ''), elevenKey: $('#setEleven').value.trim(), anthropicKey: ($('#setAnthropic') ? $('#setAnthropic').value.trim() : (settingsMem.anthropicKey || '')), imageModel: $('#setImageModel').value.trim() || DEFAULTS.imageModel, elevenModel: $('#setElevenModel').value || DEFAULTS.elevenModel });
 }
 function initSettings() {
   $('#setModel').onchange = () => $('#setModelCustomWrap').classList.toggle('hidden', $('#setModel').value !== 'custom');
+  if ($('#setAnthropicShow')) $('#setAnthropicShow').onclick = () => { const i = $('#setAnthropic'); i.type = i.type === 'password' ? 'text' : 'password'; $('#setAnthropicShow').textContent = i.type === 'password' ? 'Показать' : 'Скрыть'; };
   $('#setElevenShow').onclick = () => { const i = $('#setEleven'); i.type = i.type === 'password' ? 'text' : 'password'; $('#setElevenShow').textContent = i.type === 'password' ? 'Показать' : 'Скрыть'; };
   $('#setKeyShow').onclick = () => { const i = $('#setKey'); i.type = i.type === 'password' ? 'text' : 'password'; $('#setKeyShow').textContent = i.type === 'password' ? 'Показать' : 'Скрыть'; };
   $('#setSave').onclick = () => { settingsMem = readSettingsForm(); Store.saveSettings(settingsMem); applyTextHome(); updateKeyState(); fillSettings(); $('#setStatus').innerHTML = ''; toast('Настройки сохранены'); };
@@ -1817,6 +1892,9 @@ async function receiveHandoff() {
     $('#imgPromptStep').classList.remove('hidden');
     $('#imgStatus').textContent = 'Задание пришло со страницы claude.ai. Проверьте и нажмите «Нарисовать».';
     setTimeout(() => $('#imgPromptStep').scrollIntoView({ behavior: 'smooth', block: 'start' }), 350);
+  } else if (obj.kind === 'translate' && trUI) {
+    showSection('translate'); trUI.fill(obj);
+    setTimeout(() => toast(claudeApiReady() ? 'Текст для перевода пришёл со страницы claude.ai. Проверьте язык и нажмите «Перевести»: переводит Claude Fable 5.2 по вашему ключу.' : 'Текст для перевода пришёл. Чтобы переводил Claude Fable 5.2, вставьте ключ Claude API в «Настройках».', 9000), 400);
   } else if (obj.kind === 'speak' && audUI) {
     showSection('audio');
     if (obj.manner) audUI.manner.set(obj.manner);
